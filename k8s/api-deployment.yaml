@@ -1,0 +1,27 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: finance-api
+  labels: { app: finance-api }
+spec:
+  replicas: 2
+  selector:
+    matchLabels: { app: finance-api }
+  template:
+    metadata:
+      labels: { app: finance-api }
+    spec:
+      containers:
+        - name: api
+          image: finance-tracker-api:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8000
+          env:
+            - { name: DATABASE_URL, value: "postgresql+psycopg2://finance:finance@postgres:5432/finance" }
+            - { name: KAFKA_BOOTSTRAP_SERVERS, value: "kafka:9092" }
+            - { name: KAFKA_ENABLED, value: "true" }
+          readinessProbe:
+            httpGet: { path: /health, port: 8000 }
+            initialDelaySeconds: 5
+            periodSeconds: 10
