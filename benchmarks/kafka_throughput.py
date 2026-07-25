@@ -19,10 +19,17 @@ def percentile(values: list[float], fraction: float) -> float:
     return ordered[min(int(len(ordered) * fraction), len(ordered) - 1)]
 
 
-def run_trial(bootstrap: str, topic: str, events: int, consumers: int) -> dict[str, float]:
+def run_trial(
+    bootstrap: str,
+    topic: str,
+    events: int,
+    consumers: int,
+    target_rate: int | None,
+) -> dict[str, float]:
     run_id = uuid.uuid4().hex
     ready = threading.Barrier(consumers + 1)
     start = threading.Event()
+    stop = threading.Event()
     lock = threading.Lock()
     latencies_ms: list[float] = []
     consumed = 0
@@ -41,17 +48,21 @@ def run_trial(bootstrap: str, topic: str, events: int, consumers: int) -> dict[s
         client.seek_to_end(topic_partition)
         ready.wait()
         start.wait()
-        for message in client:
-            event = message.value
-            if event["run_id"] != run_id:
-                continue
-            latency = (time.perf_counter_ns() - event["produced_ns"]) / 1_000_000
-            with lock:
-                latencies_ms.append(latency)
-                consumed += 1
-                if consumed == events:
-                    finished_at = time.perf_counter_ns()
-                    break
+        while not stop.is_set():
+            batches = client.poll(timeout_ms=100)
+            for messages in batches.values():
+                for message in messages:
+                    event = message.value
+                    if event["run_id"] != run_id:
+                        continue
+                    latency = (time.perf_counter_ns() - event["produced_ns"]) / 1_000_000
+                    with lock:
+                        latencies_ms.append(latency)
+                        consumed += 1
+                        if consumed == events:
+                            finished_at = time.perf_counter_ns()
+                            stop.set()
+                            break
         client.close()
 
     threads = [
@@ -72,16 +83,23 @@ def run_trial(bootstrap: str, topic: str, events: int, consumers: int) -> dict[s
     )
     started_at = time.perf_counter_ns()
     start.set()
-    futures = [
-        producer.send(
-            topic,
-            key=str(index % consumers).encode(),
-            value={"run_id": run_id, "sequence": index, "produced_ns": time.perf_counter_ns()},
+    futures = []
+    for index in range(events):
+        if target_rate:
+            target_ns = started_at + (index * 1_000_000_000 // target_rate)
+            while (remaining_ns := target_ns - time.perf_counter_ns()) > 0:
+                time.sleep(remaining_ns / 1_000_000_000)
+        produced_ns = time.perf_counter_ns()
+        futures.append(
+            producer.send(
+                topic,
+                key=str(index % consumers).encode(),
+                value={"run_id": run_id, "sequence": index, "produced_ns": produced_ns},
+            )
         )
-        for index in range(events)
-    ]
+    production_finished_at = time.perf_counter_ns()
     for future in futures:
-        future.get(timeout=30)
+        future.get(timeout=120)
     producer.flush()
 
     for thread in threads:
@@ -91,10 +109,13 @@ def run_trial(bootstrap: str, topic: str, events: int, consumers: int) -> dict[s
         raise RuntimeError(f"expected {events} events, consumed {consumed}")
 
     elapsed_seconds = (finished_at - started_at) / 1_000_000_000
+    production_seconds = (production_finished_at - started_at) / 1_000_000_000
     return {
         "events_per_second": events / elapsed_seconds,
+        "producer_events_per_second": events / production_seconds,
         "median_latency_ms": statistics.median(latencies_ms),
         "p95_latency_ms": percentile(latencies_ms, 0.95),
+        "p99_latency_ms": percentile(latencies_ms, 0.99),
     }
 
 
@@ -105,6 +126,11 @@ def main() -> None:
     parser.add_argument("--events", type=int, default=20_000)
     parser.add_argument("--consumers", type=int, default=4)
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument(
+        "--rate",
+        type=int,
+        help="Target producer events/sec; omit to run at maximum producer speed",
+    )
     parser.add_argument("--skip-topic-create", action="store_true")
     args = parser.parse_args()
 
@@ -121,7 +147,7 @@ def main() -> None:
 
     results = []
     for trial in range(1, args.trials + 1):
-        result = run_trial(args.bootstrap, args.topic, args.events, args.consumers)
+        result = run_trial(args.bootstrap, args.topic, args.events, args.consumers, args.rate)
         results.append(result)
         print(f"trial {trial}: {json.dumps(result, sort_keys=True)}")
 
