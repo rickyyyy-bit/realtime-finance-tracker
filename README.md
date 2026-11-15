@@ -86,6 +86,22 @@ uvicorn app.main:app --reload
 docker compose up --build
 ```
 
+### Reproduce the Kafka benchmark on Linux
+
+The repository includes shell and Make targets for both steady-state latency and
+unthrottled saturation tests:
+
+```bash
+make benchmark-up
+make benchmark-steady
+make benchmark-saturation
+make benchmark-down
+```
+
+The measured figures, exact expanded commands, methodology, and deliberately
+unclaimed Linux tuning experiments are documented in
+[`benchmarks/README.md`](benchmarks/README.md).
+
 | Service    | URL                     |
 |------------|-------------------------|
 | FastAPI    | http://localhost:8000   |
